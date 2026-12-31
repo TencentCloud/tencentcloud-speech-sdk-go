@@ -60,6 +60,31 @@ type SpeechRecognitionResponseResultWord struct {
 	StableFlag uint32 `json:"stable_flag"`
 }
 
+// ContextPrompt 上下文提示结构
+type ContextPrompt struct {
+	ContextType string        `json:"context_type"`
+	HotwordList string        `json:"hotword_list"`
+	Prompt      []PromptItem  `json:"prompt"`
+	Dialog        []DialogTurn    `json:"dialog,omitempty"`
+}
+
+// DialogTurn
+type DialogTurn struct {
+	Question *string `json:"question" valid:"required"`
+	Answer   *string `json:"answer" valid:"required"`
+}
+
+// PromptItem 提示项结构
+type PromptItem struct {
+	ContextType string          `json:"context_type"`
+	ContextData []ContextDataItem `json:"context_data"`
+}
+
+// ContextDataItem 上下文数据项结构
+type ContextDataItem struct {
+	Text string `json:"text"`
+}
+
 // AudioFormat type
 const (
 	AudioFormatPCM   = 1
@@ -125,8 +150,9 @@ type SpeechRecognizer struct {
 	receiveEnd chan int
 	eventEnd   chan int
 
-	mutex   sync.Mutex
-	started bool
+	mutex      sync.Mutex
+	writeMutex sync.Mutex
+	started    bool
 	// closed 表示该实例已被 Stop 过，进入终止态后不允许再次 Start。
 	// 这个 SDK 的设计是每个实例对应一次 ws 会话，复用实例需要新建。
 	closed bool
@@ -275,6 +301,43 @@ func (recognizer *SpeechRecognizer) Write(data []byte) error {
 	return nil
 }
 
+// WriteContent : send ContextPrompt to server using websocket TextMessage
+func (recognizer *SpeechRecognizer) WriteContent(contextPrompt *ContextPrompt) error {
+	if contextPrompt == nil || contextPrompt.ContextType != "context" {
+		return fmt.Errorf("invalid context prompt: nil or context_type is not context")
+	}
+	recognizer.mutex.Lock()
+	defer recognizer.mutex.Unlock()
+	if !recognizer.started {
+		return fmt.Errorf("recognizer not running")
+	}
+
+	if recognizer.conn == nil {
+		return fmt.Errorf("websocket connection is not established")
+	}
+
+	// 将 ContextPrompt 结构体序列化为 JSON
+	jsonData, err := json.Marshal(contextPrompt)
+	if err != nil {
+		return fmt.Errorf("voice_id: %s, marshal error: %s", recognizer.VoiceID, err.Error())
+	}
+
+	// 使用 websocket.TextMessage 发送 JSON 数据
+	err = recognizer.writeMessage(websocket.TextMessage, jsonData)
+	if err != nil {
+		return fmt.Errorf("voice_id: %s, send error: %s", recognizer.VoiceID, err.Error())
+	}
+
+	return nil
+}
+
+// writeMessage serializes all writes to the underlying websocket connection.
+func (recognizer *SpeechRecognizer) writeMessage(messageType int, data []byte) error {
+	recognizer.writeMutex.Lock()
+	defer recognizer.writeMutex.Unlock()
+	return recognizer.conn.WriteMessage(messageType, data)
+}
+
 // Stop wait for the recognition process to complete
 func (recognizer *SpeechRecognizer) Stop() error {
 	err := recognizer.stopInternal()
@@ -313,32 +376,28 @@ func (recognizer *SpeechRecognizer) onError(code int, message string, err error)
 }
 
 func (recognizer *SpeechRecognizer) send() {
-	defer func() {
-		// handle panic
-		recognizer.genRecoverFunc()()
-		close(recognizer.sendEnd)
-	}()
+	// handle panic
+	defer close(recognizer.sendEnd)
+	defer recognizer.genRecoverFunc()()
 	//send data
 	for data := range recognizer.dataChan {
-		if err := recognizer.conn.WriteMessage(websocket.BinaryMessage, data); err != nil {
+		if err := recognizer.writeMessage(websocket.BinaryMessage, data); err != nil {
 			recognizer.onError(-1, "send error", fmt.Errorf("voice_id: %s, error: %s",
 				recognizer.VoiceID, err.Error()))
 			return
 		}
 	}
 	//send stop msg
-	if err := recognizer.conn.WriteMessage(websocket.TextMessage, []byte("{\"type\":\"end\"}")); err != nil {
+	if err := recognizer.writeMessage(websocket.TextMessage, []byte("{\"type\":\"end\"}")); err != nil {
 		recognizer.onError(-1, "send error", fmt.Errorf("voice_id: %s, error: %s",
 			recognizer.VoiceID, err.Error()))
 	}
 }
 
 func (recognizer *SpeechRecognizer) eventDispatch() {
-	defer func() {
-		// handle panic
-		recognizer.genRecoverFunc()()
-		close(recognizer.eventEnd)
-	}()
+	// handle panic
+	defer close(recognizer.eventEnd)
+	defer recognizer.genRecoverFunc()()
 	for e := range recognizer.eventChan {
 		switch e.t {
 		case eventTypeRecognitionStart:
@@ -358,12 +417,10 @@ func (recognizer *SpeechRecognizer) eventDispatch() {
 }
 
 func (recognizer *SpeechRecognizer) receive() {
-	defer func() {
-		// handle panic
-		recognizer.genRecoverFunc()()
-		close(recognizer.eventChan)
-		close(recognizer.receiveEnd)
-	}()
+	// handle panic
+	defer close(recognizer.receiveEnd)
+	defer close(recognizer.eventChan)
+	defer recognizer.genRecoverFunc()()
 	index := -1
 	for {
 		_, data, err := recognizer.conn.ReadMessage()
@@ -542,6 +599,7 @@ func (recognizer *SpeechRecognizer) genRecoverFunc() func() {
 			}
 			retErr := fmt.Errorf("panic error ocurred! [err: %s] [stack: %s]",
 				err.Error(), string(debug.Stack()))
+			defer func() { _ = recover() }()
 			recognizer.eventChan <- speechRecognitionEvent{
 				t: eventTypeFail,
 				r: newSpeechRecognitionResponse(-1, "panic error", recognizer.VoiceID,

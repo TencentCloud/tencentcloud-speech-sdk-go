@@ -121,6 +121,7 @@ func process(id int, file string) error {
 		fmt.Printf("%s|recognizer start failed, error: %v\n", time.Now().Format("2006-01-02 15:04:05"), err)
 		return err
 	}
+
 	for {
 		data := make([]byte, SliceSize)
 		n, err := audio.Read(data)
@@ -144,4 +145,39 @@ func process(id int, file string) error {
 	}
 	recognizer.Stop()
 	return nil
+}
+
+// sendContextPrompt 演示通过文本帧发送上下文提示，需在 Start 成功后、发送音频前调用
+func sendContextPrompt(recognizer *asr.SpeechRecognizer) {
+	contextPrompt := &asr.ContextPrompt{
+		ContextType: "context",
+		HotwordList: "腾讯云|10,语音识别|10,人工智能|10,云计算|10",
+		Prompt: []asr.PromptItem{
+			{
+				ContextType: "scene",
+				ContextData: []asr.ContextDataItem{
+					{Text: "技术会议场景"},
+					{Text: "产品讨论"},
+					{Text: "项目汇报"},
+				},
+			},
+			{
+				ContextType: "domain",
+				ContextData: []asr.ContextDataItem{
+					{Text: "云服务"},
+					{Text: "语音技术"},
+					{Text: "AI算法"},
+				},
+			},
+		},
+	}
+
+	// 发送上下文提示到服务器
+	err := recognizer.WriteContent(contextPrompt)
+	if err != nil {
+		fmt.Printf("%s|send context prompt failed, error: %v\n", time.Now().Format("2006-01-02 15:04:05"), err)
+		// 注意：发送上下文提示失败不一定要终止识别流程，可以继续进行音频识别
+	} else {
+		fmt.Printf("%s|context prompt sent successfully\n", time.Now().Format("2006-01-02 15:04:05"))
+	}
 }
